@@ -357,9 +357,6 @@ jobs:
           rm -f $HOME/.netrc
         if: ${{ always() }}
 
-  # NOTE: if this job is re-enabled, share dist/ from build-docker with actions/upload-artifact and
-  # actions/download-artifact. Do not use actions/cache keyed on the commit SHA, as it can restore
-  # the snapshot binaries built by ci.yml over the release binaries.
   # generate-assertion-doc:
   #   if: ${{ !contains(inputs.skip_jobs, 'generate-assertion-doc') }}
   #   name: Assertion Doc ${{ matrix.prometheus.os }}/${{ matrix.prometheus.arch }}
@@ -397,6 +394,9 @@ jobs:
   #         EOF
   #         chmod 600 $HOME/.netrc
 
+  #     # NOTE: if this job is re-enabled, share dist/ from build-docker with actions/upload-artifact and
+  #     # actions/download-artifact instead. Do not use actions/cache keyed on the commit SHA, as it can
+  #     # restore the snapshot binaries built by ci.yml over the release binaries.
   #     - name: Fetch Cached Artifacts
   #       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
   #       with:
