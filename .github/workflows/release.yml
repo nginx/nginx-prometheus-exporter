@@ -57,7 +57,14 @@ jobs:
 
       - name: Get version
         id: vars
-        run: echo "tag=${{ inputs.version }}" >> $GITHUB_OUTPUT
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '${VERSION}'. Expected X.Y.Z (without a leading 'v')."
+            exit 1
+          fi
+          echo "tag=${VERSION}" >> "$GITHUB_OUTPUT"
 
   tag:
     if: ${{ !contains(inputs.skip_jobs, 'tag') }}
@@ -185,12 +192,30 @@ jobs:
             name=public.ecr.aws/nginx/nginx-prometheus-exporter,enable=true
             name=quay.io/nginx/nginx-prometheus-exporter,enable=true
             name=localhost:5000/nginx/nginx-prometheus-exporter
+          flavor: |
+            latest=false
           tags: |
-            type=raw,value=${{ needs.variables.outputs.tag }}
+            type=semver,pattern={{version}},value=v${{ needs.variables.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.variables.outputs.tag }}
+            type=semver,pattern={{major}},value=v${{ needs.variables.outputs.tag }}
+            type=raw,value=latest
           labels: |
             org.opencontainers.image.vendor=NGINX Inc <integrations@nginx.com>
         env:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+
+      - name: Summarize image tags
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ needs.variables.outputs.tag }}
+        run: |
+          {
+            echo "## Image tags for ${VERSION}"
+            echo
+            echo '```text'
+            echo "${TAGS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create/Update Draft
         uses: lucacome/draft-release@08f1af054ed446630440d177e1015a517500e97c # v2.2.3
@@ -238,14 +263,24 @@ jobs:
           chmod +x binary-json.sh
           echo "json=$(./binary-json.sh ${{ github.workspace }}/dist ${{ github.event.repository.name }} "nginx-prometheus-exporter")" >> $GITHUB_OUTPUT
 
-      - name: Store Artifacts in Cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ github.workspace }}/dist
-          key: nginx-prometheus-exporter-${{ github.sha }}
-
-      - name: Print NGINX Prometheus Exporter info
-        run: ./dist/nginx-prometheus-exporter_linux_amd64_v1/nginx-prometheus-exporter --version
+      - name: Verify NGINX Prometheus Exporter binary version
+        env:
+          VERSION: ${{ needs.variables.outputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          out=$(./dist/nginx-prometheus-exporter_linux_amd64_v1/nginx-prometheus-exporter --version 2>&1)
+          echo "${out}"
+          {
+            echo "## Binary version"
+            echo
+            echo '```text'
+            echo "${out}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${DRY_RUN}" != "true" ]] && ! grep -qF "version ${VERSION} (" <<< "${out}"; then
+            echo "::error::Binary does not report version ${VERSION}. Refusing to build the image."
+            exit 1
+          fi
         continue-on-error: false
 
       - name: Build and Push Docker Image
@@ -264,6 +299,41 @@ jobs:
           no-cache: true
           provenance: mode=max
           sbom: true
+
+      - name: Verify pushed image version
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ needs.variables.outputs.tag }}
+        run: |
+          out=$(docker run --rm "localhost:5000/nginx/nginx-prometheus-exporter:${VERSION}" --version 2>&1)
+          echo "${out}"
+          if ! grep -qF "version ${VERSION} (" <<< "${out}"; then
+            echo "::error::Pushed image does not report version ${VERSION}."
+            exit 1
+          fi
+
+      - name: Verify image tags in registries
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ needs.variables.outputs.tag }}
+        run: |
+          digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+
+          failed=0
+          while read -r ref; do
+            [[ -z "${ref}" || "${ref}" == localhost:* ]] && continue
+            image="${ref%:*}"
+            want=$(digest "${image}:${VERSION}")
+            got=$(digest "${ref}")
+            if [[ -z "${want}" || "${want}" != "${got}" ]]; then
+              echo "::error::${ref} (${got}) does not match ${image}:${VERSION} (${want})"
+              failed=1
+            else
+              echo "OK ${ref} -> ${got}"
+            fi
+          done <<< "${TAGS}"
+          exit "${failed}"
 
       - name: Scan image
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
@@ -287,6 +357,9 @@ jobs:
           rm -f $HOME/.netrc
         if: ${{ always() }}
 
+  # NOTE: if this job is re-enabled, share dist/ from build-docker with actions/upload-artifact and
+  # actions/download-artifact. Do not use actions/cache keyed on the commit SHA, as it can restore
+  # the snapshot binaries built by ci.yml over the release binaries.
   # generate-assertion-doc:
   #   if: ${{ !contains(inputs.skip_jobs, 'generate-assertion-doc') }}
   #   name: Assertion Doc ${{ matrix.prometheus.os }}/${{ matrix.prometheus.arch }}
